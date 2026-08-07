@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile the NetBox MCP boundary every 30 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=mcp-netbox-reconcile.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

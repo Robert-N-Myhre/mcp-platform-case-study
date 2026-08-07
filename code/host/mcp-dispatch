@@ -1,0 +1,57 @@
+#!/bin/bash
+
+set -euo pipefail
+
+log_empty_rejection() {
+    unset SSH_ORIGINAL_COMMAND
+    /usr/bin/logger --journald >/dev/null 2>&1 <<'EOF' || :
+MESSAGE_ID=ad98d5f9222f4eb5b05a40ac580408c2
+MESSAGE=mcp_dispatch_rejected
+PRIORITY=4
+SYSLOG_IDENTIFIER=mcp-dispatch
+MCP_EVENT=mcp_dispatch_rejected
+MCP_REASON=empty
+EOF
+}
+
+log_unrecognized_rejection() {
+    unset SSH_ORIGINAL_COMMAND
+    /usr/bin/logger --journald >/dev/null 2>&1 <<'EOF' || :
+MESSAGE_ID=ad98d5f9222f4eb5b05a40ac580408c2
+MESSAGE=mcp_dispatch_rejected
+PRIORITY=4
+SYSLOG_IDENTIFIER=mcp-dispatch
+MCP_EVENT=mcp_dispatch_rejected
+MCP_REASON=unrecognized
+EOF
+}
+
+reject() {
+    printf '%s\n' \
+        'Requested MCP service is not permitted.' >&2
+    return 1
+}
+
+main() {
+    case "${SSH_ORIGINAL_COMMAND:-}" in
+        smoke-test)
+            exec /usr/bin/sudo -n -- /usr/local/bin/run-mcp-smoke-test
+            ;;
+
+        netbox)
+            exec /usr/bin/sudo -n -- /usr/local/bin/run-netbox-mcp
+            ;;
+
+        '')
+            log_empty_rejection
+            reject
+            ;;
+
+        *)
+            log_unrecognized_rejection
+            reject
+            ;;
+    esac
+}
+
+main

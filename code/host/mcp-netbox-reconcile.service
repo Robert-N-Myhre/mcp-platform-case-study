@@ -1,0 +1,29 @@
+[Unit]
+Description=Reconcile NetBox MCP policy and ephemeral workloads
+After=docker.service mcp-netbox-network.service
+Wants=mcp-netbox-network.service
+ConditionPathExists=/var/run/docker.sock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/mcp-core/reconcile-netbox-mcp-workloads --apply
+User=root
+Group=root
+SyslogIdentifier=mcp-netbox-reconcile
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+ReadWritePaths=/run /var/lib/mcp-core
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_NET_ADMIN

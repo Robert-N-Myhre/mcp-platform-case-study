@@ -1,0 +1,633 @@
+#!/usr/bin/python3
+"""Manage the persistent NetBox MCP Docker network and host firewall boundary.
+
+The default mode is a read-only exact-state check. ``--apply`` creates the
+boundary only from an entirely absent state and is idempotent once exact.
+``--preflight`` validates an absent or exact boundary without changing it.
+``--repair`` is reserved for the root reconciler after every recognized NetBox
+session has been terminated. ``--recover`` removes only unambiguously owned
+partial transaction state. No mode reads an MCP credential.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+DOCKER = "/usr/bin/docker"
+IPTABLES = "/usr/sbin/iptables"
+IP = "/usr/sbin/ip"
+STATE_DIRECTORY = Path("/var/lib/mcp-core")
+MARKER = STATE_DIRECTORY / "netbox-network.transaction"
+DOCKER_SOCKET = "unix:///var/run/docker.sock"
+
+NETWORK = "mcp-netbox-egress"
+BRIDGE = "mcpnb0"
+SUBNET = "172.30.254.0/28"
+GATEWAY = "172.30.254.1"
+NETBOX_IP = "192.0.2.15"
+FORWARD_CHAIN = "MCP-NETBOX-FWD"
+INPUT_CHAIN = "MCP-NETBOX-IN"
+BOUNDARY_LABEL = "io.mcp-core.boundary"
+BOUNDARY_VALUE = "netbox"
+POLICY_LABEL = "io.mcp-core.policy-version"
+POLICY_VERSION = "1"
+POLICY_COMMENT = "mcp-core:netbox:v1"
+WORKLOAD_LABEL = "io.mcp-core.workload"
+WORKLOAD_VALUE = "netbox"
+MARKER_VERSION = 1
+
+
+def marked(*rule: str) -> tuple[str, ...]:
+    return (*rule[:-2], "-m", "comment", "--comment", POLICY_COMMENT, *rule[-2:])
+
+
+FORWARD_RULES = (
+    marked(
+        "-d",
+        f"{NETBOX_IP}/32",
+        "-i",
+        BRIDGE,
+        "-p",
+        "tcp",
+        "-m",
+        "tcp",
+        "--dport",
+        "443",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "NEW,ESTABLISHED",
+        "-j",
+        "ACCEPT",
+    ),
+    marked(
+        "-s",
+        f"{NETBOX_IP}/32",
+        "-o",
+        BRIDGE,
+        "-p",
+        "tcp",
+        "-m",
+        "tcp",
+        "--sport",
+        "443",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "RELATED,ESTABLISHED",
+        "-j",
+        "ACCEPT",
+    ),
+    marked("-i", BRIDGE, "-j", "DROP"),
+    marked("-o", BRIDGE, "-j", "DROP"),
+)
+INPUT_RULES = (marked("-i", BRIDGE, "-j", "DROP"),)
+FORWARD_JUMPS = (
+    marked("-i", BRIDGE, "-j", FORWARD_CHAIN),
+    marked("-o", BRIDGE, "-j", FORWARD_CHAIN),
+)
+INPUT_JUMPS = (marked("-i", BRIDGE, "-j", INPUT_CHAIN),)
+
+
+class PolicyError(RuntimeError):
+    """A sanitized persistent-policy failure."""
+
+
+def fail(message: str) -> None:
+    raise PolicyError(message)
+
+
+def command_environment() -> dict[str, str]:
+    return {
+        "HOME": "/root",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "DOCKER_CONFIG": "/nonexistent",
+    }
+
+
+def run(
+    executable: str,
+    *arguments: str,
+    check: bool = False,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    completed = subprocess.run(
+        [executable, *arguments],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=command_environment(),
+    )
+    if check and completed.returncode != 0:
+        fail(f"Required command failed: {Path(executable).name}")
+    return completed
+
+
+def docker(*arguments: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return run(DOCKER, "--host", DOCKER_SOCKET, *arguments, check=check)
+
+
+def iptables(*arguments: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return run(IPTABLES, "--wait", "5", *arguments, check=check)
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        fail("Root authority is required")
+
+
+def require_prerequisites() -> None:
+    if sys.version_info[:2] != (3, 12):
+        fail("Python 3.12 is required")
+    for executable in (DOCKER, IPTABLES, IP):
+        path = Path(executable)
+        if not path.is_file() or not os.access(path, os.X_OK):
+            fail(f"Required executable is unavailable: {executable}")
+    try:
+        metadata = STATE_DIRECTORY.lstat()
+    except FileNotFoundError:
+        fail(f"Required state directory is absent: {STATE_DIRECTORY}")
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or STATE_DIRECTORY.is_symlink()
+        or metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        fail("State directory metadata is invalid")
+
+
+def chain_lines(chain: str) -> list[tuple[str, ...]] | None:
+    result = iptables("-S", chain)
+    if result.returncode != 0:
+        diagnostic = result.stderr.lower()
+        if "no chain/target/match by that name" in diagnostic:
+            return None
+        fail(f"Could not inspect firewall chain: {chain}")
+    rules: list[tuple[str, ...]] = []
+    for line in result.stdout.splitlines():
+        try:
+            fields = shlex.split(line)
+        except ValueError:
+            fail(f"Firewall chain output is invalid: {chain}")
+        if fields[:2] == ["-N", chain] or fields[:2] == ["-P", chain]:
+            continue
+        if fields[:2] != ["-A", chain]:
+            fail(f"Firewall chain output is unexpected: {chain}")
+        rules.append(tuple(fields[2:]))
+    return rules
+
+
+def custom_chain_state(chain: str, expected: tuple[tuple[str, ...], ...]) -> str:
+    rules = chain_lines(chain)
+    if rules is None:
+        return "absent"
+    if tuple(rules) == expected:
+        return "exact"
+    if any(POLICY_COMMENT not in rule for rule in rules):
+        return "ambiguous"
+    return "drift"
+
+
+def parent_jump_state(
+    chain: str,
+    target: str,
+    expected: tuple[tuple[str, ...], ...],
+) -> str:
+    rules = chain_lines(chain)
+    if rules is None:
+        fail(f"Required host firewall chain is absent: {chain}")
+    targeting = [rule for rule in rules if "-j" in rule and rule[-1] == target]
+    if any(POLICY_COMMENT not in rule for rule in targeting):
+        return "ambiguous"
+    if not targeting:
+        return "absent"
+    if tuple(targeting) != expected:
+        return "drift"
+    expected_positions = list(range(len(expected)))
+    actual_positions = [rules.index(rule) for rule in targeting]
+    return "exact" if actual_positions == expected_positions else "drift"
+
+
+def inspect_network() -> tuple[str, dict[str, Any] | None]:
+    result = docker("network", "inspect", NETWORK)
+    if result.returncode != 0:
+        diagnostic = result.stderr.lower()
+        if "no such network" in diagnostic or "not found" in diagnostic:
+            if Path(f"/sys/class/net/{BRIDGE}").exists():
+                return "ambiguous", None
+            return "absent", None
+        fail("Could not inspect persistent NetBox network")
+    try:
+        document = json.loads(result.stdout)[0]
+    except (json.JSONDecodeError, IndexError, TypeError):
+        fail("Docker returned invalid NetBox network state")
+    if not isinstance(document, dict):
+        fail("Docker returned invalid NetBox network state")
+    labels = document.get("Labels") or {}
+    if (
+        labels.get(BOUNDARY_LABEL) != BOUNDARY_VALUE
+        or labels.get(POLICY_LABEL) != POLICY_VERSION
+    ):
+        return "ambiguous", document
+    options = document.get("Options") or {}
+    configs = document.get("IPAM", {}).get("Config") or []
+    exact = all(
+        (
+            document.get("Name") == NETWORK,
+            document.get("Driver") == "bridge",
+            document.get("Scope") == "local",
+            document.get("EnableIPv6") is False,
+            configs == [{"Subnet": SUBNET, "Gateway": GATEWAY}],
+            options.get("com.docker.network.bridge.name") == BRIDGE,
+            options.get("com.docker.network.bridge.enable_icc") == "false",
+            options.get("com.docker.network.bridge.enable_ip_masquerade") == "true",
+        )
+    )
+    containers = document.get("Containers") or {}
+    if not isinstance(containers, dict):
+        fail("Docker returned invalid NetBox network endpoint state")
+    for identifier in containers:
+        if re.fullmatch(r"[0-9a-f]{64}", identifier) is None:
+            return "ambiguous", document
+        inspected = docker("inspect", "--", identifier)
+        if inspected.returncode != 0:
+            return "ambiguous", document
+        try:
+            endpoint = json.loads(inspected.stdout)[0]
+        except (json.JSONDecodeError, IndexError, TypeError):
+            return "ambiguous", document
+        if not isinstance(endpoint, dict):
+            return "ambiguous", document
+        endpoint_config = endpoint.get("Config") or {}
+        if not isinstance(endpoint_config, dict):
+            return "ambiguous", document
+        endpoint_labels = endpoint_config.get("Labels") or {}
+        if not isinstance(endpoint_labels, dict):
+            return "ambiguous", document
+        if (
+            endpoint_labels.get(WORKLOAD_LABEL) != WORKLOAD_VALUE
+            or endpoint_labels.get(POLICY_LABEL) != POLICY_VERSION
+        ):
+            return "ambiguous", document
+    return ("exact" if exact else "drift"), document
+
+
+def policy_state() -> tuple[str, dict[str, str]]:
+    network_state, _ = inspect_network()
+    states = {
+        "network": network_state,
+        "forward_chain": custom_chain_state(FORWARD_CHAIN, FORWARD_RULES),
+        "input_chain": custom_chain_state(INPUT_CHAIN, INPUT_RULES),
+        "forward_jumps": parent_jump_state("DOCKER-USER", FORWARD_CHAIN, FORWARD_JUMPS),
+        "input_jumps": parent_jump_state("INPUT", INPUT_CHAIN, INPUT_JUMPS),
+    }
+    values = set(states.values())
+    if values == {"exact"}:
+        return "exact", states
+    if values == {"absent"}:
+        return "absent", states
+    if "ambiguous" in values:
+        return "ambiguous", states
+    return "drift", states
+
+
+def validate_subnet_available() -> None:
+    candidate = ipaddress.ip_network(SUBNET)
+    listing = docker("network", "ls", "--quiet", check=True)
+    identifiers = [line for line in listing.stdout.splitlines() if line]
+    if identifiers:
+        inspected = docker("network", "inspect", *identifiers, check=True)
+        try:
+            documents = json.loads(inspected.stdout)
+        except json.JSONDecodeError:
+            fail("Docker returned invalid network inventory")
+        for document in documents:
+            for config in document.get("IPAM", {}).get("Config", []) or []:
+                value = config.get("Subnet")
+                if value and candidate.overlaps(ipaddress.ip_network(value)):
+                    fail("Reserved NetBox subnet overlaps an existing Docker network")
+    routes = run(IP, "-json", "route", "show", "table", "all", check=True)
+    try:
+        documents = json.loads(routes.stdout)
+    except json.JSONDecodeError:
+        fail("Host route inventory is invalid")
+    for route in documents:
+        value = route.get("dst")
+        if not value or value == "default" or ":" in value:
+            continue
+        if candidate.overlaps(ipaddress.ip_network(value, strict=False)):
+            fail("Reserved NetBox subnet overlaps an existing host route")
+
+
+def managed_container_ids() -> list[str]:
+    result = docker(
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        f"label={WORKLOAD_LABEL}={WORKLOAD_VALUE}",
+        check=True,
+    )
+    identifiers = [line for line in result.stdout.splitlines() if line]
+    if any(re.fullmatch(r"[0-9a-f]{64}", item) is None for item in identifiers):
+        fail("Managed container inventory contains an invalid identity")
+    return identifiers
+
+
+def create_network() -> None:
+    docker(
+        "network",
+        "create",
+        "--driver",
+        "bridge",
+        "--subnet",
+        SUBNET,
+        "--gateway",
+        GATEWAY,
+        "--ipv6=false",
+        "--opt",
+        f"com.docker.network.bridge.name={BRIDGE}",
+        "--opt",
+        "com.docker.network.bridge.enable_icc=false",
+        "--opt",
+        "com.docker.network.bridge.enable_ip_masquerade=true",
+        "--label",
+        f"{BOUNDARY_LABEL}={BOUNDARY_VALUE}",
+        "--label",
+        f"{POLICY_LABEL}={POLICY_VERSION}",
+        NETWORK,
+        check=True,
+    )
+
+
+def install_firewall() -> None:
+    iptables("-N", FORWARD_CHAIN, check=True)
+    for rule in FORWARD_RULES:
+        iptables("-A", FORWARD_CHAIN, *rule, check=True)
+    iptables("-N", INPUT_CHAIN, check=True)
+    for rule in INPUT_RULES:
+        iptables("-A", INPUT_CHAIN, *rule, check=True)
+    for rule in reversed(FORWARD_JUMPS):
+        iptables("-I", "DOCKER-USER", "1", *rule, check=True)
+    for rule in reversed(INPUT_JUMPS):
+        iptables("-I", "INPUT", "1", *rule, check=True)
+
+
+def delete_targeting_jumps(chain: str, target: str) -> None:
+    rules = chain_lines(chain)
+    if rules is None:
+        fail(f"Required host firewall chain is absent: {chain}")
+    targeting = [rule for rule in rules if "-j" in rule and rule[-1] == target]
+    if any(POLICY_COMMENT not in rule for rule in targeting):
+        fail(f"Refusing ambiguous firewall jump cleanup: {chain}")
+    for rule in targeting:
+        iptables("-D", chain, *rule, check=True)
+
+
+def delete_custom_chain(chain: str) -> None:
+    rules = chain_lines(chain)
+    if rules is None:
+        return
+    if any(POLICY_COMMENT not in rule for rule in rules):
+        fail(f"Refusing ambiguous firewall chain cleanup: {chain}")
+    allowed_tokens = {POLICY_COMMENT}
+    if any(not allowed_tokens.intersection(rule) for rule in rules):
+        fail(f"Refusing unowned firewall chain cleanup: {chain}")
+    iptables("-F", chain, check=True)
+    iptables("-X", chain, check=True)
+
+
+def delete_owned_firewall() -> None:
+    delete_targeting_jumps("DOCKER-USER", FORWARD_CHAIN)
+    delete_targeting_jumps("INPUT", INPUT_CHAIN)
+    delete_custom_chain(FORWARD_CHAIN)
+    delete_custom_chain(INPUT_CHAIN)
+
+
+def delete_owned_network() -> None:
+    state, document = inspect_network()
+    if state == "absent":
+        return
+    if state == "ambiguous" or document is None:
+        fail("Refusing ambiguous NetBox network cleanup")
+    if document.get("Containers"):
+        fail("Refusing to remove the NetBox network with attached endpoints")
+    docker("network", "rm", NETWORK, check=True)
+
+
+def marker_payload(mode: str) -> dict[str, Any]:
+    return {
+        "version": MARKER_VERSION,
+        "mode": mode,
+        "network": NETWORK,
+        "bridge": BRIDGE,
+        "subnet": SUBNET,
+        "policy_version": POLICY_VERSION,
+    }
+
+
+def write_marker(mode: str) -> None:
+    descriptor = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as stream:
+        json.dump(marker_payload(mode), stream, sort_keys=True, separators=(",", ":"))
+        stream.write("\n")
+
+
+def read_marker() -> dict[str, Any]:
+    try:
+        metadata = MARKER.lstat()
+    except FileNotFoundError:
+        fail("No persistent-network transaction requires recovery")
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or MARKER.is_symlink()
+        or metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+        or metadata.st_nlink != 1
+    ):
+        fail("Persistent-network transaction marker metadata is invalid")
+    try:
+        document = json.loads(MARKER.read_text(encoding="ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        fail("Persistent-network transaction marker is invalid")
+    if not isinstance(document, dict):
+        fail("Persistent-network transaction marker is invalid")
+    expected = marker_payload(document.get("mode", ""))
+    if document != expected or document.get("mode") not in {"apply", "repair"}:
+        fail("Persistent-network transaction marker identifies unknown state")
+    return document
+
+
+def create_exact_boundary() -> None:
+    create_network()
+    install_firewall()
+    state, _ = policy_state()
+    if state != "exact":
+        fail("Persistent NetBox boundary did not validate after creation")
+
+
+def apply_boundary() -> None:
+    state, _ = policy_state()
+    if state == "exact":
+        print("boundary=exact action=unchanged")
+        print("apply_complete=no_changes")
+        return
+    if state != "absent":
+        fail("Persistent NetBox boundary requires reconciler repair or review")
+    validate_subnet_available()
+    write_marker("apply")
+    create_exact_boundary()
+    MARKER.unlink()
+    print("boundary=exact action=created")
+    print("apply_complete=installed")
+
+
+def repair_boundary() -> None:
+    if managed_container_ids():
+        fail("Refusing policy repair while recognized sessions remain")
+    state, states = policy_state()
+    if state == "exact":
+        print("boundary=exact action=unchanged")
+        print("repair_complete=no_changes")
+        return
+    if state == "ambiguous":
+        fail("Persistent NetBox boundary is ambiguous; automatic repair refused")
+    write_marker("repair")
+    delete_owned_firewall()
+    if states["network"] == "drift":
+        delete_owned_network()
+    network_state, _ = inspect_network()
+    if network_state == "absent":
+        validate_subnet_available()
+        create_network()
+    install_firewall()
+    final, _ = policy_state()
+    if final != "exact":
+        fail("Persistent NetBox boundary did not validate after repair")
+    MARKER.unlink()
+    print("boundary=exact action=repaired")
+    print("repair_complete=passed")
+
+
+def recover_boundary() -> None:
+    read_marker()
+    if managed_container_ids():
+        fail("Refusing transaction recovery while recognized sessions remain")
+    state, _ = policy_state()
+    if state == "ambiguous":
+        fail("Persistent NetBox boundary is ambiguous; recovery refused")
+    delete_owned_firewall()
+    delete_owned_network()
+    final, _ = policy_state()
+    if final != "absent":
+        fail("Persistent-network recovery left owned residue")
+    MARKER.unlink()
+    print("recovery=complete boundary=absent")
+
+
+def print_check() -> None:
+    if MARKER.exists() or MARKER.is_symlink():
+        fail(f"Transaction marker requires inspection or --recover: {MARKER}")
+    state, states = policy_state()
+    print(f"boundary={state} network={NETWORK} subnet={SUBNET}")
+    print("policy=netbox_443_only host_denied ipv6_disabled external_dns_denied")
+    print("components=" + ",".join(f"{key}:{value}" for key, value in states.items()))
+    if state != "exact":
+        fail("Persistent NetBox boundary is not exact")
+    print("check_complete=no_changes")
+
+
+def print_preflight() -> None:
+    state, states = policy_state()
+    if state == "absent":
+        validate_subnet_available()
+        action = "create"
+    elif state == "exact":
+        action = "unchanged"
+    else:
+        fail("Persistent NetBox boundary requires review before apply")
+    print(f"planned={action} boundary={state} network={NETWORK} subnet={SUBNET}")
+    print("policy=netbox_443_only host_denied ipv6_disabled external_dns_denied")
+    print("components=" + ",".join(f"{key}:{value}" for key, value in states.items()))
+    print("credential=not_read output=sanitized")
+    print("check_complete=no_changes")
+
+
+def parse_arguments(arguments: list[str]) -> str:
+    parser = argparse.ArgumentParser(add_help=False)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true")
+    group.add_argument("--preflight", action="store_true")
+    group.add_argument("--apply", action="store_true")
+    group.add_argument("--repair", action="store_true")
+    group.add_argument("--recover", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    try:
+        namespace, extras = parser.parse_known_args(arguments)
+    except SystemExit:
+        return "invalid"
+    if namespace.help:
+        return "help"
+    if extras:
+        return "invalid"
+    if namespace.apply:
+        return "apply"
+    if namespace.preflight:
+        return "preflight"
+    if namespace.repair:
+        return "repair"
+    if namespace.recover:
+        return "recover"
+    return "check"
+
+
+def main(arguments: list[str] | None = None) -> int:
+    mode = parse_arguments(sys.argv[1:] if arguments is None else arguments)
+    if mode in {"help", "invalid"}:
+        print(
+            "Usage: manage-netbox-mcp-network "
+            "[--check|--preflight|--apply|--repair|--recover]",
+            file=sys.stderr,
+        )
+        return 0 if mode == "help" else 64
+    try:
+        require_root()
+        require_prerequisites()
+        if mode != "recover" and (MARKER.exists() or MARKER.is_symlink()):
+            fail(f"Transaction marker requires inspection or --recover: {MARKER}")
+        if mode == "check":
+            print_check()
+        elif mode == "preflight":
+            print_preflight()
+        elif mode == "apply":
+            apply_boundary()
+        elif mode == "repair":
+            repair_boundary()
+        else:
+            recover_boundary()
+        return 0
+    except (PolicyError, OSError, subprocess.TimeoutExpired, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        if mode in {"apply", "repair", "recover"} and MARKER.exists():
+            print(f"ERROR: Transaction marker retained: {MARKER}", file=sys.stderr)
+        return 78
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

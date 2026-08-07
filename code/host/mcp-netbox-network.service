@@ -1,0 +1,35 @@
+[Unit]
+Description=Establish the persistent NetBox MCP network boundary
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+Before=mcp-netbox-reconcile.service
+ConditionPathExists=/var/run/docker.sock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/mcp-core/manage-netbox-mcp-network --apply
+RemainAfterExit=yes
+User=root
+Group=root
+SyslogIdentifier=mcp-netbox-network
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+ReadWritePaths=/run /var/lib/mcp-core
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target
